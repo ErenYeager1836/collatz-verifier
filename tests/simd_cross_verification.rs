@@ -75,11 +75,12 @@ fn simd_matches_scalar_near_the_safe_envelope_boundary() {
 #[test]
 fn simd_matches_naive_reference_per_number() {
     use collatz_verifier::collatz::trace_shortcut;
-    use collatz_verifier::simd::{SimdSieve as S, LANES};
+    use collatz_verifier::simd::SimdSieve as S;
 
+    const STEP: u64 = 8;
     let simd = S::new(15, 20);
-    for base in (1u64..100_000).step_by(LANES) {
-        let hi = (base + LANES as u64).min(100_000);
+    for base in (1u64..100_000).step_by(STEP as usize) {
+        let hi = (base + STEP).min(100_000);
         let report = verify_range_simd(&simd, base, hi);
         // Cross-check the aggregate against ground truth computed directly
         // from the naive reference for this exact sub-range.

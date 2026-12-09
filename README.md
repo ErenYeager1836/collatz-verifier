@@ -207,56 +207,105 @@ embarrassingly parallelizes. [`src/verify.rs`](src/verify.rs) uses
 [`rayon`](https://docs.rs/rayon) to spread each batch across all available
 CPU cores — the primary, always-available parallel path.
 
-### SIMD (AVX2): vectorizing within each core
+### SIMD / vector engines: AVX-512, AVX2, and lane work-stealing
 
 [`src/simd.rs`](src/simd.rs) adds a second, *additive* layer of
-parallelism on top of multi-core rayon: within each core, 4 independent
-starting numbers are processed simultaneously via AVX2 256-bit vector
-instructions (4 lanes of 64 bits), each doing its own lookup-table jump in
-lockstep.
+parallelism on top of multi-core rayon: within each core, several
+independent starting numbers are processed at once - 8 lanes with
+AVX-512, 4 with AVX2 - each doing its own lookup-table jump.
+`detect_engine()` runtime-detects `avx512f` first, then `avx2`, falling
+back to a portable scalar engine if neither is present; nothing is ever
+assumed, and the vector intrinsics don't even compile off `x86_64`.
 
-**Why u64 lanes, not u128:** AVX2 has no native 128-bit-lane arithmetic,
-and hand-rolling one would be a lot of additional unsafe code for a
-dubious payoff at the scale this project verifies. Instead, `SimdSieve`
-uses a deliberately small table window `k` and computes an *exact* safe
-envelope `safe_max_n` (from the table's real max multiplier/additive
-constant, not assumed) such that `n * mult + add` is guaranteed to fit in
-`u64` for every `n <= safe_max_n`. Every SIMD jump checks this bound
-before it's issued; any lane that would exceed it - or that lands on the
-terminal `{1, 2}` cycle - is handed off to the already cross-verified
-u128 scalar engine for the rest of its trajectory. Correctness therefore
-never depends on the SIMD path at all, only performance does. AVX2 is
-never assumed present: `is_x86_feature_detected!("avx2")` gates it at
-runtime, with a correct scalar fallback when it's absent (and the
-intrinsics don't even compile outside `x86_64`).
+**Why u64 lanes, not u128:** neither AVX2 nor AVX-512F has native
+128-bit-lane arithmetic, and hand-rolling one would be a lot of additional
+unsafe code for a dubious payoff at this project's scale. Instead,
+`SimdSieve` uses a deliberately small table window `k` and computes an
+*exact* safe envelope `safe_max_n` (from the table's real max
+multiplier/additive constant, not assumed) such that `n * mult + add` is
+guaranteed to fit in `u64` for every `n <= safe_max_n`. Every jump checks
+this bound before it's issued; any lane that would exceed it - or that
+lands on the terminal `{1, 2}` cycle - is handed off to the already
+cross-verified u128 scalar engine for the rest of its trajectory.
+Correctness therefore never depends on which vector engine is used at
+all, only performance does.
 
-**Mandatory cross-verification (same discipline as the scalar engine):**
-before being trusted for anything, the SIMD path must agree exactly with
-the already-verified scalar accelerated engine. See
+**Mandatory cross-verification (same discipline as everywhere else):**
+AVX-512, AVX2, and the scalar engine must all agree exactly with each
+other and with the already-verified scalar *accelerated* engine (itself
+gated against naive). See
 [`tests/simd_cross_verification.rs`](tests/simd_cross_verification.rs)
-(runs in CI), plus a larger one-off check actually run in this session:
+(runs in CI; auto-detects whichever engine is present) plus `src/simd.rs`'s
+own unit tests, which additionally cross-check AVX2 against AVX-512
+directly and deliberately exercise the `safe_max_n` overflow-fallback
+boundary. **Result: PASSED**, on every engine this machine has.
+
+#### Attempt 1: vectorize the jump arithmetic (regressed, reported honestly)
+
+The first attempt vectorized the per-jump multiply-add-shift directly:
+AVX-512F's `_mm512_mullo_epi64` gives the true low 64 bits of a 64x64
+product in one instruction (exact, not a truncation, because of the
+`safe_max_n` guarantee above); AVX2 has no equivalent, so its path
+decomposes `n` into 32-bit hi/lo halves and combines two 32x32->64
+partial products instead. Per-lane table entries were fetched two ways,
+both measured:
 
 ```
-$ cargo run --release -- cross-check-simd --target 500000000 --k-simd 16 --k-scalar 22
-Cross-checking SIMD (k=16) vs scalar accelerated (k=22) over [1, 500000000)...
+$ cargo run --release -- cross-check-simd --target 500000000 --k-simd 16 --k-scalar 22 --vector avx512
 AGREEMENT CONFIRMED over 499999999 integers.
-scalar accelerated: 20.05s (24935282 nums/sec)
-simd (avx2=true):      15.90s (31454956 nums/sec)
-additional SIMD speedup over scalar: 1.26x
+scalar accelerated:    24.69s (20252811 nums/sec)
+simd (vector=Avx512): 31.98s (15635583 nums/sec)
+additional speedup over scalar accelerated: 0.77x
 ```
 
-**Honest result: a real, measured 1.26x additional speedup** over the
-already-accelerated scalar engine (not a replacement for it - this is
-*on top of* the existing 8-core rayon parallelism, both runs above used
-all 8 cores). This is well below the naive "4 lanes -> 4x" expectation,
-and that is expected, not a bug: Collatz steps are data-dependent -
-different starting numbers take different numbers of steps to converge,
-so within a 4-lane group some lanes finish early and sit idle (masked
-off) while the rest of the group continues, and the per-lane table
-lookup itself is done with scalar loads rather than a hardware gather
-instruction (kept simple for correctness; a gather-based version is
-further future work, not implemented here). 1.26x is the real, honest
-number this implementation achieves, not a theoretical one.
+**Honest result: this was a regression, not an improvement** - AVX-512
+measured *slower* than plain scalar code, both with scalar-array-pack
+table lookups (~0.9x) and with hardware gather instructions
+(`_mm256_i64gather_epi64` / `_mm512_i64gather_epi64`, ~0.8x, i.e. *worse*
+than without gather). Gather instructions are well known to have high
+per-element latency on several Intel client/mobile microarchitectures
+(this machine is a Tiger Lake laptop part, not a server chip), and that
+latency - combined with ordinary lane-management overhead - outweighs the
+arithmetic saved by vectorizing a computation (one multiply-add-shift)
+that was already cheap to begin with. Both engines remain fully correct
+(the cross-verification gate passes on them) and are kept, runtime
+auto-detected, for completeness and for hardware where this trade-off may
+differ - but they are not the fastest option on this machine, and this
+project reports that plainly rather than quietly preferring whichever
+engine sounds more advanced.
+
+#### Attempt 2: lane work-stealing (the real, genuine win)
+
+The actual bottleneck - previously measured at a modest 1.26x speedup,
+far below a naive "W lanes -> Wx" expectation - is lane divergence:
+Collatz steps are data-dependent, so within a fixed-size group some lanes
+finish early and sit idle until the slowest lane in the group catches up.
+`run_chunk_refill_*` fixes this with the same idea GPUs use for
+divergent-branch stream compaction, adapted to CPU SIMD: each chunk of
+the range owns a shared "next unclaimed number" cursor, and the instant a
+lane finishes, it is immediately refilled with the next unclaimed number
+from the same chunk instead of idling.
+
+This genuinely worked - and notably, it works even in **plain scalar
+code, with no SIMD intrinsics at all**:
+
+```
+$ cargo run --release -- cross-check-simd --target 500000000 --k-simd 16 --k-scalar 22 --vector fastest
+Cross-checking SIMD (k=16, vector=Scalar) vs scalar accelerated (k=22) over [1, 500000000)...
+AGREEMENT CONFIRMED over 499999999 integers.
+scalar accelerated:    25.33s (19742609 nums/sec)
+simd (vector=Scalar): 17.06s (29301175 nums/sec)
+additional speedup over scalar accelerated: 1.48x
+```
+
+**Honest result: a real, measured 1.48x speedup from work-stealing alone**
+(no vectorization), the fastest verified-correct option on this machine.
+The CLI's `--vector fastest` (the default whenever `--engine simd` is
+used) selects this scalar-refill engine specifically, not whatever the
+widest available instruction set is - see `VectorArg::resolve` in
+`src/main.rs`. `--vector avx512` / `avx2` / `scalar` remain available
+explicitly, for comparison or for hardware where vectorization might
+actually help.
 
 ### GPU: not built here, and why
 

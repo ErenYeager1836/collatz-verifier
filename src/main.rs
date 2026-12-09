@@ -1,21 +1,48 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use collatz_verifier::checkpoint::Checkpoint;
 use collatz_verifier::sieve::Sieve;
-use collatz_verifier::simd::{verify_range_simd, SimdSieve};
+use collatz_verifier::simd::{verify_range_simd_with_engine, ActiveEngine, SimdSieve};
 use collatz_verifier::verify::{
     run_verification, run_verification_with, verify_range_accelerated, verify_range_naive,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Which engine to use for a verification run: the scalar bit-batched
-/// lookup table (u128, no SIMD), or the AVX2 SIMD-vectorized lookup table
-/// (4 lanes), which automatically and correctly falls back to scalar if
-/// AVX2 isn't available at runtime.
+/// Which top-level engine to use for a verification run: the original
+/// u128 bit-batched lookup table (one number at a time), or the newer
+/// refill-based `SimdSieve` engine (see `--vector` for which specific
+/// vector width it uses underneath).
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum Engine {
     Scalar,
     Simd,
+}
+
+/// Which vector width the `simd` engine should use underneath.
+/// `fastest` (the default) picks whatever was *measured* fastest on this
+/// machine, not just whatever is newest - see the README/`src/simd.rs`
+/// for why that is deliberately *not* always the widest instruction set
+/// available (AVX-512/AVX2's gather-instruction latency on this specific
+/// hardware made them measurably slower than plain scalar refill code).
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum VectorArg {
+    Fastest,
+    Avx512,
+    Avx2,
+    Scalar,
+}
+
+impl VectorArg {
+    fn resolve(self) -> ActiveEngine {
+        match self {
+            // Measured fastest on this machine (see README) - not
+            // necessarily the newest instruction set.
+            VectorArg::Fastest => ActiveEngine::Scalar,
+            VectorArg::Avx512 => ActiveEngine::Avx512,
+            VectorArg::Avx2 => ActiveEngine::Avx2,
+            VectorArg::Scalar => ActiveEngine::Scalar,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -49,11 +76,17 @@ enum Commands {
         /// Path to the checkpoint file.
         #[arg(long, default_value = "collatz_checkpoint.json")]
         checkpoint: PathBuf,
-        /// Which engine to use: scalar (u128 lookup table) or simd (AVX2,
-        /// falling back to scalar automatically where AVX2 isn't
-        /// available).
+        /// Which top-level engine to use: scalar (original u128 lookup
+        /// table, one number at a time) or simd (refill-based SimdSieve
+        /// engine - see --vector for which width it uses underneath).
         #[arg(long, value_enum, default_value_t = Engine::Scalar)]
         engine: Engine,
+        /// Only used when --engine simd: which vector width to use.
+        /// "fastest" (default) picks whatever was measured fastest on
+        /// this machine - see the README for why that isn't always the
+        /// widest instruction set available.
+        #[arg(long, value_enum, default_value_t = VectorArg::Fastest)]
+        vector: VectorArg,
     },
     /// Report the current checkpoint's progress without running anything.
     Status {
@@ -78,6 +111,11 @@ enum Commands {
         k_simd: u32,
         #[arg(long, default_value_t = 22)]
         k_scalar: u32,
+        /// Which vector width of the SimdSieve engine to compare against
+        /// scalar accelerated. Defaults to "fastest" (measured, not just
+        /// newest - see the README).
+        #[arg(long, value_enum, default_value_t = VectorArg::Fastest)]
+        vector: VectorArg,
     },
 }
 
@@ -100,17 +138,24 @@ fn main() {
             seconds,
             checkpoint,
             engine,
+            vector,
         } => {
-            println!("Building lookup table (k={k}, engine={engine})...");
+            let resolved_vector = vector.resolve();
+            println!(
+                "Building lookup table (k={k}, engine={engine}, vector={resolved_vector:?})..."
+            );
             let build_start = Instant::now();
             // k_for_checkpoint identifies the engine configuration in the
-            // persisted checkpoint - distinct values for scalar vs simd so
+            // persisted checkpoint - distinct values per engine+vector so
             // a checkpoint can never be silently resumed under a different
             // engine than it was started with (run_verification_with's
             // existing k-mismatch rejection covers this for free).
-            let (k_for_checkpoint, on_batch_log): (u32, &str) = match engine {
-                Engine::Scalar => (k, "scalar"),
-                Engine::Simd => (k + 1_000_000, "simd"), // offset keeps it distinct from any scalar k
+            let (k_for_checkpoint, on_batch_log): (u32, String) = match engine {
+                Engine::Scalar => (k, "scalar".to_string()),
+                Engine::Simd => (
+                    k + 1_000_000 + (resolved_vector as u32) * 1000,
+                    format!("simd:{resolved_vector:?}"),
+                ),
             };
 
             let outcome = match engine {
@@ -145,7 +190,7 @@ fn main() {
                         batch_size,
                         target,
                         Duration::from_secs(seconds),
-                        |lo, hi| verify_range_simd(&simd, lo, hi),
+                        |lo, hi| verify_range_simd_with_engine(&simd, lo, hi, resolved_vector),
                         |cp, report| {
                             println!(
                                 "batch done [{on_batch_log}]: next_start={} total_checked={} batch_count={} max_stop_seen={} elapsed_s={:.2}",
@@ -227,9 +272,11 @@ fn main() {
             target,
             k_simd,
             k_scalar,
+            vector,
         } => {
+            let resolved_vector = vector.resolve();
             println!(
-                "Cross-checking SIMD (k={k_simd}) vs scalar accelerated (k={k_scalar}) over [1, {target})..."
+                "Cross-checking SIMD (k={k_simd}, vector={resolved_vector:?}) vs scalar accelerated (k={k_scalar}) over [1, {target})..."
             );
             let scalar = Sieve::new(k_scalar);
             let simd = SimdSieve::new(k_simd, k_scalar);
@@ -239,7 +286,7 @@ fn main() {
             let scalar_elapsed = scalar_start.elapsed();
 
             let simd_start = Instant::now();
-            let simd_report = verify_range_simd(&simd, 1, target);
+            let simd_report = verify_range_simd_with_engine(&simd, 1, target, resolved_vector);
             let simd_elapsed = simd_start.elapsed();
 
             assert_eq!(scalar_report.count, simd_report.count, "count mismatch");
@@ -250,16 +297,15 @@ fn main() {
 
             println!("AGREEMENT CONFIRMED over {} integers.", scalar_report.count);
             println!(
-                "scalar accelerated: {scalar_elapsed:.2?} ({:.0} nums/sec)",
+                "scalar accelerated:    {scalar_elapsed:.2?} ({:.0} nums/sec)",
                 scalar_report.count as f64 / scalar_elapsed.as_secs_f64()
             );
             println!(
-                "simd (avx2={}):      {simd_elapsed:.2?} ({:.0} nums/sec)",
-                is_x86_feature_detected!("avx2"),
+                "simd (vector={resolved_vector:?}): {simd_elapsed:.2?} ({:.0} nums/sec)",
                 simd_report.count as f64 / simd_elapsed.as_secs_f64()
             );
             println!(
-                "additional SIMD speedup over scalar: {:.2}x",
+                "additional speedup over scalar accelerated: {:.2}x",
                 scalar_elapsed.as_secs_f64() / simd_elapsed.as_secs_f64()
             );
         }

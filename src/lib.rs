@@ -10,4 +10,5 @@
 pub mod checkpoint;
 pub mod collatz;
 pub mod sieve;
+pub mod simd;
 pub mod verify;

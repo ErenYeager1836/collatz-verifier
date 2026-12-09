@@ -1,9 +1,22 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use collatz_verifier::checkpoint::Checkpoint;
 use collatz_verifier::sieve::Sieve;
-use collatz_verifier::verify::{run_verification, verify_range_accelerated, verify_range_naive};
+use collatz_verifier::simd::{verify_range_simd, SimdSieve};
+use collatz_verifier::verify::{
+    run_verification, run_verification_with, verify_range_accelerated, verify_range_naive,
+};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// Which engine to use for a verification run: the scalar bit-batched
+/// lookup table (u128, no SIMD), or the AVX2 SIMD-vectorized lookup table
+/// (4 lanes), which automatically and correctly falls back to scalar if
+/// AVX2 isn't available at runtime.
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Engine {
+    Scalar,
+    Simd,
+}
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +49,11 @@ enum Commands {
         /// Path to the checkpoint file.
         #[arg(long, default_value = "collatz_checkpoint.json")]
         checkpoint: PathBuf,
+        /// Which engine to use: scalar (u128 lookup table) or simd (AVX2,
+        /// falling back to scalar automatically where AVX2 isn't
+        /// available).
+        #[arg(long, value_enum, default_value_t = Engine::Scalar)]
+        engine: Engine,
     },
     /// Report the current checkpoint's progress without running anything.
     Status {
@@ -50,6 +68,26 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         k: u32,
     },
+    /// Cross-verify the SIMD (AVX2) engine against the scalar accelerated
+    /// engine over [1, target) and assert they agree exactly, then report
+    /// both throughputs and the real measured speedup.
+    CrossCheckSimd {
+        #[arg(long)]
+        target: u64,
+        #[arg(long, default_value_t = 16)]
+        k_simd: u32,
+        #[arg(long, default_value_t = 22)]
+        k_scalar: u32,
+    },
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Engine::Scalar => write!(f, "scalar"),
+            Engine::Simd => write!(f, "simd"),
+        }
+    }
 }
 
 fn main() {
@@ -61,30 +99,62 @@ fn main() {
             batch_size,
             seconds,
             checkpoint,
+            engine,
         } => {
-            println!("Building lookup table (k={k})...");
+            println!("Building lookup table (k={k}, engine={engine})...");
             let build_start = Instant::now();
-            let sieve = Sieve::new(k);
-            println!(
-                "Table built in {:.2?} ({} entries).",
-                build_start.elapsed(),
-                1u64 << k
-            );
+            // k_for_checkpoint identifies the engine configuration in the
+            // persisted checkpoint - distinct values for scalar vs simd so
+            // a checkpoint can never be silently resumed under a different
+            // engine than it was started with (run_verification_with's
+            // existing k-mismatch rejection covers this for free).
+            let (k_for_checkpoint, on_batch_log): (u32, &str) = match engine {
+                Engine::Scalar => (k, "scalar"),
+                Engine::Simd => (k + 1_000_000, "simd"), // offset keeps it distinct from any scalar k
+            };
 
-            let outcome = run_verification(
-                &sieve,
-                &checkpoint,
-                k,
-                batch_size,
-                target,
-                Duration::from_secs(seconds),
-                |cp, report| {
+            let outcome = match engine {
+                Engine::Scalar => {
+                    let sieve = Sieve::new(k);
                     println!(
-                        "batch done: next_start={} total_checked={} batch_count={} max_stop_seen={} elapsed_s={:.2}",
-                        cp.next_start, cp.total_checked, report.count, cp.max_stopping_time_seen, cp.elapsed_seconds
+                        "Table built in {:.2?} ({} entries).",
+                        build_start.elapsed(),
+                        1u64 << k
                     );
-                },
-            )
+                    run_verification(
+                        &sieve,
+                        &checkpoint,
+                        k_for_checkpoint,
+                        batch_size,
+                        target,
+                        Duration::from_secs(seconds),
+                        |cp, report| {
+                            println!(
+                                "batch done [{on_batch_log}]: next_start={} total_checked={} batch_count={} max_stop_seen={} elapsed_s={:.2}",
+                                cp.next_start, cp.total_checked, report.count, cp.max_stopping_time_seen, cp.elapsed_seconds
+                            );
+                        },
+                    )
+                }
+                Engine::Simd => {
+                    let simd = SimdSieve::new(k, 22);
+                    println!("Table built in {:.2?}.", build_start.elapsed());
+                    run_verification_with(
+                        &checkpoint,
+                        k_for_checkpoint,
+                        batch_size,
+                        target,
+                        Duration::from_secs(seconds),
+                        |lo, hi| verify_range_simd(&simd, lo, hi),
+                        |cp, report| {
+                            println!(
+                                "batch done [{on_batch_log}]: next_start={} total_checked={} batch_count={} max_stop_seen={} elapsed_s={:.2}",
+                                cp.next_start, cp.total_checked, report.count, cp.max_stopping_time_seen, cp.elapsed_seconds
+                            );
+                        },
+                    )
+                }
+            }
             .expect("verification run failed");
 
             let cp = outcome.checkpoint;
@@ -151,6 +221,46 @@ fn main() {
             println!(
                 "speedup: {:.1}x",
                 naive_elapsed.as_secs_f64() / accel_elapsed.as_secs_f64()
+            );
+        }
+        Commands::CrossCheckSimd {
+            target,
+            k_simd,
+            k_scalar,
+        } => {
+            println!(
+                "Cross-checking SIMD (k={k_simd}) vs scalar accelerated (k={k_scalar}) over [1, {target})..."
+            );
+            let scalar = Sieve::new(k_scalar);
+            let simd = SimdSieve::new(k_simd, k_scalar);
+
+            let scalar_start = Instant::now();
+            let scalar_report = verify_range_accelerated(&scalar, 1, target);
+            let scalar_elapsed = scalar_start.elapsed();
+
+            let simd_start = Instant::now();
+            let simd_report = verify_range_simd(&simd, 1, target);
+            let simd_elapsed = simd_start.elapsed();
+
+            assert_eq!(scalar_report.count, simd_report.count, "count mismatch");
+            assert_eq!(
+                scalar_report.max_stopping_time, simd_report.max_stopping_time,
+                "max stopping time mismatch"
+            );
+
+            println!("AGREEMENT CONFIRMED over {} integers.", scalar_report.count);
+            println!(
+                "scalar accelerated: {scalar_elapsed:.2?} ({:.0} nums/sec)",
+                scalar_report.count as f64 / scalar_elapsed.as_secs_f64()
+            );
+            println!(
+                "simd (avx2={}):      {simd_elapsed:.2?} ({:.0} nums/sec)",
+                is_x86_feature_detected!("avx2"),
+                simd_report.count as f64 / simd_elapsed.as_secs_f64()
+            );
+            println!(
+                "additional SIMD speedup over scalar: {:.2}x",
+                scalar_elapsed.as_secs_f64() / simd_elapsed.as_secs_f64()
             );
         }
     }

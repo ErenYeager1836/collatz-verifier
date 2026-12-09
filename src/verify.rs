@@ -100,6 +100,35 @@ pub fn run_verification(
     batch_size: u64,
     target_hi: u64,
     time_budget: Duration,
+    on_batch: impl FnMut(&Checkpoint, &BatchReport),
+) -> std::io::Result<RunOutcome> {
+    run_verification_with(
+        checkpoint_path,
+        k,
+        batch_size,
+        target_hi,
+        time_budget,
+        |lo, hi| verify_range_accelerated(sieve, lo, hi),
+        on_batch,
+    )
+}
+
+/// Generalized version of [`run_verification`]: identical checkpoint/
+/// resume machinery, but parameterized over *any* batch-verifying
+/// function, so the same proven-correct resume logic is shared by every
+/// engine (scalar accelerated, SIMD, ...) instead of being duplicated per
+/// engine. `k` is only used as part of the checkpoint's identity (to
+/// refuse resuming under mismatched parameters); it does not have to
+/// literally be the lookup table's window size if `verify_batch` uses a
+/// different engine's own notion of `k` - callers should pass whatever
+/// value uniquely identifies the engine configuration in use.
+pub fn run_verification_with(
+    checkpoint_path: &Path,
+    k: u32,
+    batch_size: u64,
+    target_hi: u64,
+    time_budget: Duration,
+    mut verify_batch: impl FnMut(u64, u64) -> BatchReport,
     mut on_batch: impl FnMut(&Checkpoint, &BatchReport),
 ) -> std::io::Result<RunOutcome> {
     let mut checkpoint = match Checkpoint::load(checkpoint_path)? {
@@ -127,7 +156,7 @@ pub fn run_verification(
         let hi = (lo + batch_size).min(target_hi);
 
         let batch_start = Instant::now();
-        let report = verify_range_accelerated(sieve, lo, hi);
+        let report = verify_batch(lo, hi);
         let batch_elapsed = batch_start.elapsed().as_secs_f64();
 
         // Only after the batch has fully, successfully completed (no

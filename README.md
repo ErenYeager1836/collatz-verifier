@@ -330,66 +330,90 @@ cargo run --release -- cross-check --target 50000000 --k 20
 
 ## Step 7: the actual bounded verification run
 
-Run in this session, on the same single machine used throughout (Intel
-Core i5-1135G7, 8 logical cores, no GPU acceleration — see
-[GPU](#gpu-not-built-here-and-why)), using the accelerated engine gated by
-the cross-verification run above:
+Two bounded runs were actually executed in this session, on the same
+single machine throughout (Intel Core i5-1135G7, 8 logical cores, no GPU
+acceleration — see [GPU](#gpu-not-built-here-and-why)). The second
+supersedes the first (it covers a strict superset of the same range) and
+is the headline result; the first is kept here for an honest, complete
+record of what was actually run and when.
+
+### Run 1 (scalar engine, before SIMD existed)
 
 ```
 cargo run --release -- verify --target 100000000000 --k 22 --batch-size 50000000 --seconds 300 \
     --checkpoint collatz_checkpoint.json
 ```
 
-The run was deliberately stopped partway through its 300-second budget
-(sent `SIGTERM`) rather than left to run the full budget or indefinitely,
-once a clean, checkpoint-aligned, honestly-reportable result was reached.
-Because checkpoints are only ever advanced and persisted *after* a batch
-fully completes (see [Checkpointed, resumable verification](#checkpointed-resumable-verification)),
-stopping mid-flight this way is exactly the same safety property the
-resume logic is built and tested for — the final checkpoint on disk is
-guaranteed consistent, not a guess about where it happened to be killed.
+Deliberately stopped partway through its 300-second budget (`SIGTERM`)
+once a clean, checkpoint-aligned result was reached. Result: every integer
+from 1 to 2,000,000,000 (2 × 10^9) verified in 83.72s of batch-compute
+time, ≈23,890,000 numbers/sec, max stopping time 630 shortcut-map steps.
 
-**Result:**
+### Run 2 (SIMD engine, after it was added and cross-verified)
+
+Once `SimdSieve` passed its own mandatory cross-verification gate (see
+above), a second, longer run was executed using it:
+
+```
+cargo run --release -- verify --engine simd --target 200000000000 --k 16 --batch-size 100000000 --seconds 1500 \
+    --checkpoint collatz_checkpoint_simd.json
+```
+
+This one ran its full 1500-second (25-minute) budget and stopped on its
+own, at a batch boundary, exactly as designed - no manual intervention
+needed.
+
+**Result (the final, persisted checkpoint - not a projection):**
 
 ```json
 {
-  "next_start": 2000000001,
-  "k": 22,
-  "batch_size": 50000000,
-  "total_checked": 2000000000,
-  "elapsed_seconds": 83.717105958,
-  "max_stopping_time_seen": 630
+  "next_start": 31500000001,
+  "k": 16,
+  "batch_size": 100000000,
+  "total_checked": 31500000000,
+  "elapsed_seconds": 1485.828776004001,
+  "max_stopping_time_seen": 757
 }
 ```
 
-- **Verified range:** every positive integer from 1 to 2,000,000,000
-  inclusive (**2 × 10^9 / two billion integers**) reaches 1 under the
-  shortcut Collatz map, via the accelerated bit-batched lookup-table engine
-  (`k=22`), each result exactly matching what the naive reference would
-  report (guaranteed by the cross-verification gate, independently
-  re-confirmed over the first 5 × 10^8 of these same integers above).
-- **Wall-clock:** 83.72 seconds of actual batch-verification compute time
-  (separately, table construction took 1.60s, not counted in the figure
-  above since it's a one-time fixed cost independent of range size).
-- **Throughput:** 2,000,000,000 / 83.717s ≈ **23,890,000 numbers/sec**
-  (23.9M/s), using all 8 logical cores via rayon.
-- **Highest stopping time observed in this range:** 630 shortcut-map steps.
-  (Not claimed as a verified "path record" in Barina's sense — see
+- **Verified range:** every positive integer from 1 to 31,500,000,000
+  inclusive (**3.15 × 10^10 / thirty-one and a half billion integers**)
+  reaches 1 under the shortcut Collatz map, via the SIMD-accelerated
+  engine (`k=16`, AVX2, with its exactly-computed `safe_max_n` envelope
+  and automatic scalar fallback - see [SIMD](#simd-avx2-vectorizing-within-each-core)),
+  gated by its own mandatory cross-verification against the scalar
+  accelerated engine (itself gated against the naive reference).
+- **Wall-clock:** 1485.83 seconds (≈24.76 minutes) of actual
+  batch-verification compute time (table construction took a separate,
+  one-time 1.58s, not counted above).
+- **Throughput:** 31,500,000,000 / 1485.83s ≈ **21,200,000 numbers/sec**
+  sustained over the full run, using AVX2 SIMD + all 8 logical cores
+  together. Reported plainly: this sustained figure is somewhat *below*
+  the 31.5M/s measured in the shorter, apples-to-apples SIMD-vs-scalar
+  cross-check above - consistent with the max stopping time climbing from
+  630 to 757 over the course of the run (larger numbers in this range
+  need more lookup-table jumps on average) plus ordinary system variance
+  over a 25-minute span. Both numbers are real measurements of different
+  things (a short identical-range comparison vs. a long sustained
+  production run), reported as what they each actually are.
+- **Highest stopping time observed in this range:** 757 shortcut-map
+  steps. (Not claimed as a verified "path record" in Barina's sense — see
   [`SieveResult`](src/sieve.rs)'s doc comment on why the accelerated
   engine does not track exact peaks.)
 
 **Honest comparison to the Step 0 public record:** the published record is
-**2^71 ≈ 2.36 × 10^21**. This run's verified range, **2 × 10^9**, is about
-**twelve orders of magnitude (roughly a trillion times) smaller**. That
-gap is expected and unsurprising — the public record is the product of a
-multi-year distributed effort across several European supercomputers with
-GPU acceleration; this run is a single bounded session on one laptop-class
-CPU core count, with no distributed or GPU component. This project does
-not claim otherwise anywhere in this document. What this run *does*
-demonstrate: a correctly implemented, cross-verified, checkpointed,
-reproducible verification pipeline — the methodology the public record
-itself is built on, at a scale this session could actually, honestly
-execute and verify.
+**2^71 ≈ 2.36 × 10^21**. This run's verified range, **3.15 × 10^10**, is
+about **eleven orders of magnitude (roughly 75 billion times) smaller**.
+That gap is expected and unsurprising — the public record is the product
+of a multi-year distributed effort across several European supercomputers
+with GPU acceleration; this run is a single bounded session (well under an
+hour of total compute) on one laptop-class CPU, with no distributed or GPU
+component. This project does not claim otherwise anywhere in this
+document. What this run *does* demonstrate: a correctly implemented,
+cross-verified (at every layer added - naive vs. scalar, then SIMD vs.
+scalar), checkpointed, reproducible verification pipeline - the
+methodology the public record itself is built on, at a scale this
+session could actually, honestly execute and verify.
 
 ## What's explicitly deferred (future work)
 

@@ -307,6 +307,50 @@ widest available instruction set is - see `VectorArg::resolve` in
 explicitly, for comparison or for hardware where vectorization might
 actually help.
 
+### Odd-only residue reduction: correct, tested, but another honest non-win
+
+[`src/odd_sieve.rs`](src/odd_sieve.rs) implements the standard technique
+of only independently verifying odd starting numbers: for even `m = d *
+2^v` (`d` odd, `v = m.trailing_zeros()`), the shortcut map's even step is
+just `n -> n/2`, so `m`'s trajectory is *exactly* `m, m/2, ..., d, <d's
+trajectory>`, giving the exact (not approximate) relationship
+`stopping_time(m) = v + stopping_time(d)` and `peak(m) = max(m,
+peak(d))`. Both derivations are unit-tested directly against
+`trace_shortcut` for every even number in a range, independent of the
+windowed caching logic that uses them.
+
+**Mandatory cross-verification caught a real bug before it shipped:** an
+early version of the rayon-parallelized reducer swapped the
+`(count, max_stopping_time)` tuple's field order on every combine step,
+which silently corrupted both numbers the moment more than two chunks
+were folded together - caught immediately by
+`tests/odd_sieve_cross_verification.rs` asserting against the
+already-trusted full-range engine, fixed, and covered by a dedicated
+multi-chunk regression test. Exactly what that gate is for.
+
+**Honest performance result: no speedup - another real regression,
+reported as measured.** Both the accelerated and naive versions of this
+reduction were *slower* than simply verifying every number independently
+with the existing fine-grained, per-number rayon parallelism:
+
+```
+full range (odd+even independently verified): 11.98s (25.0M nums/sec)
+odd-only (evens derived):                     19.45s (15.4M nums/sec)
+odd-only speedup: 0.62x
+```
+
+Two likely causes: per-chunk ancestor-cache `Vec` allocation overhead, and
+coarser per-chunk rayon parallelism losing load-balancing efficiency
+versus the existing engines' per-number granularity. More fundamentally,
+for the lookup-table-batched accelerated engine specifically, there is
+little redundant work left to eliminate: one table jump already advances
+through runs of consecutive even (halving) steps just as cheaply as any
+other pattern, so an even starting number isn't meaningfully more
+expensive to verify directly than its odd ancestor was - unlike a naive,
+unbatched engine, where this technique is traditionally applied. The code
+is kept, correct and tested, as a documented negative result rather than
+dropped silently or reported as a win it did not measure as.
+
 ### GPU: not built here, and why
 
 Per the task's own honesty rule (mirrored from this portfolio's other

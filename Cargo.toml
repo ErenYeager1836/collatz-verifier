@@ -1,0 +1,14 @@
+[package]
+name = "collatz-verifier"
+version = "0.1.0"
+edition = "2021"
+authors = ["ErenYeager1836"]
+description = "Computational verification of the Collatz conjecture up to a bound, using a Barina-style bit-batched lookup table, with mandatory naive-vs-accelerated cross-verification, rayon parallelism, and checkpointed resume."
+license = "MIT"
+repository = "https://github.com/ErenYeager1836/collatz-verifier"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"

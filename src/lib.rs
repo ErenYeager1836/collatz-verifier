@@ -9,3 +9,4 @@
 
 pub mod collatz;
 pub mod sieve;
+pub mod verify;

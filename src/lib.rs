@@ -8,3 +8,4 @@
 //! record this work is checked against.
 
 pub mod collatz;
+pub mod sieve;

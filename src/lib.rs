@@ -7,6 +7,7 @@
 //! scope and honesty notes, and for citations of the published verification
 //! record this work is checked against.
 
+pub mod checkpoint;
 pub mod collatz;
 pub mod sieve;
 pub mod verify;

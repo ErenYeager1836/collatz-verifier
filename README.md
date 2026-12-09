@@ -231,6 +231,14 @@ can't be trusted — exactly the failure mode this project is explicit about
 avoiding. **GPU acceleration is therefore explicitly deferred as future
 work**, not implemented, not claimed.
 
+**This was independently re-confirmed on the real underlying hardware**
+(not just inside this sandbox): a direct `lspci` check on the machine
+itself returned the same result — only the integrated Intel Iris Xe
+(TigerLake-LP) is present, no discrete NVIDIA/AMD GPU. This settles the
+question rather than leaving it as a sandbox-specific artifact: there is
+no discrete GPU on this machine, full stop, and the "no GPU path" decision
+holds regardless of sandboxing.
+
 ## Checkpointed, resumable verification
 
 A long verification run persists its progress to a JSON checkpoint file

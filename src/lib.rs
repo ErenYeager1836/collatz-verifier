@@ -9,6 +9,8 @@
 
 pub mod checkpoint;
 pub mod collatz;
+pub mod coordinator;
+pub mod distributed;
 pub mod odd_sieve;
 pub mod sieve;
 pub mod simd;

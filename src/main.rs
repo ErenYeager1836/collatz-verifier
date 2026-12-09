@@ -117,6 +117,31 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = VectorArg::Fastest)]
         vector: VectorArg,
     },
+    /// Run a distributed-coordination server: hands out ranges to workers
+    /// over HTTP, merges their reports into one authoritative checkpoint.
+    /// See the README's honesty note on what this has and hasn't been
+    /// tested across.
+    ServeCoordinator {
+        #[arg(long)]
+        target: u64,
+        #[arg(long, default_value_t = 50_000_000)]
+        batch_size: u64,
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: String,
+        /// Stop the server after this many seconds (for bounded demo
+        /// runs; omit for a long-running server).
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+    /// Run a distributed-coordination worker: repeatedly claims a range
+    /// from --addr, verifies it locally, and reports back, until the
+    /// coordinator has nothing left to hand out.
+    RunWorker {
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        addr: String,
+        #[arg(long, default_value_t = 16)]
+        k: u32,
+    },
 }
 
 impl std::fmt::Display for Engine {
@@ -308,6 +333,37 @@ fn main() {
                 "additional speedup over scalar accelerated: {:.2}x",
                 scalar_elapsed.as_secs_f64() / simd_elapsed.as_secs_f64()
             );
+        }
+        Commands::ServeCoordinator {
+            target,
+            batch_size,
+            bind,
+            seconds,
+        } => {
+            use collatz_verifier::coordinator::Coordinator;
+            use std::net::TcpListener;
+            use std::sync::{Arc, Mutex};
+            use std::time::Instant;
+
+            let listener = TcpListener::bind(&bind).expect("failed to bind");
+            println!("Coordinator listening on {bind}, target={target}, batch_size={batch_size}");
+            let coord = Arc::new(Mutex::new(Coordinator::new(target, batch_size)));
+            let start = Instant::now();
+            collatz_verifier::distributed::serve(listener, Arc::clone(&coord), || {
+                seconds.is_some_and(|s| start.elapsed().as_secs() >= s)
+            });
+            let c = coord.lock().unwrap();
+            let prefix = c.contiguous_verified_prefix();
+            let (total_count, max_stop) = c.completed_summary();
+            println!("Coordinator stopped. Contiguous verified prefix: [1, {prefix}).");
+            println!("Total reported count: {total_count}, max stopping time seen: {max_stop}.");
+        }
+        Commands::RunWorker { addr, k } => {
+            let simd = SimdSieve::new(k, 22);
+            println!("Worker starting, connecting to coordinator at {addr}...");
+            let total =
+                collatz_verifier::distributed::run_worker(&addr, &simd).expect("worker failed");
+            println!("Worker done: verified {total} integers, no more work from coordinator.");
         }
     }
 }

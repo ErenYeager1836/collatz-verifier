@@ -1,10 +1,25 @@
 # collatz-verifier
 
+[![CI](https://github.com/ErenYeager1836/collatz-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/ErenYeager1836/collatz-verifier/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A correctness-first computational verification tool for the Collatz
 conjecture: it checks, by direct computation, that every positive integer up
 to some bound reaches 1 under the Collatz map. **It does not attempt to
 prove the conjecture** — that requires a mathematical breakthrough, not
 software. See [What this does and does not prove](#what-this-does-and-does-not-prove).
+
+**At a glance**
+
+- Naive reference, `O(2^k)` lookup-table engine, AVX2/AVX-512 engines and an odd-only reducer, each gated by exact per-number agreement with the one before it.
+- Fastest verified engine on the test machine: lane work-stealing, 1.48x over the scalar table engine.
+- Checkpointed resume, and a coordinator/worker mode over HTTP with leases for crashed workers.
+- Verified range so far: see [Step 7](#step-7-the-actual-bounded-verification-run). The public record is 2^71 (Barina, 2025); this project is nowhere near it and does not claim to be.
+
+```sh
+cargo run --release -- cross-check --target 10000000 --k 20   # naive vs accelerated must agree
+cargo run --release -- verify --target 1000000000 --engine simd
+```
 
 ## The conjecture
 
@@ -524,8 +539,8 @@ count checkpoint - exactly the kind of centralized task assignment the
 actual published distributed effort (Barina 2025, cited above) uses.
 
 ```sh
-# On the coordinator machine:
-cargo run --release -- serve-coordinator --target 10000000000 --batch-size 50000000 --bind 0.0.0.0:7878
+# On the coordinator machine (trusted network only, see below):
+cargo run --release -- serve-coordinator --target 10000000000 --batch-size 50000000 --bind 0.0.0.0:7878 --lease-secs 600
 
 # On each worker machine:
 cargo run --release -- run-worker --addr <coordinator-ip>:7878 --k 16
@@ -557,6 +572,14 @@ with no gap and no double count.** This was also smoke-tested manually
 via the actual CLI (`serve-coordinator` + `run-worker` in separate
 processes against a real bound socket on this machine), successfully
 verifying 1,999,999 integers end-to-end.
+
+### Failure handling and trust model
+
+- **Crashed workers.** Every claim is a lease (`--lease-secs`, default 600). A range not reported in time is handed to the next worker that asks, so a worker that dies after `/claim` no longer leaves a permanent hole below which the verified prefix can never advance. If the original worker reports late, an identical report is accepted as a duplicate and a different one is flagged as a conflict.
+- **Partial reports.** A report must say it checked exactly `hi - lo` integers. Before this check, a report with any count, including 0, marked the whole range verified.
+- **Rejected reports.** The worker stops with an error when the coordinator rejects its report, instead of counting the range as done.
+- **Hostile requests.** Bodies over 64 KiB, header lines over 8 KiB and connections idle for 30 s are dropped. The old parser allocated whatever `Content-Length` said, so a single request could abort the coordinator.
+- **Not handled: lying workers.** There is no authentication and no redundant re-verification, so anyone who can reach the port can claim a range and report it verified. Run the coordinator on a network you trust. Assigning each range to two workers and comparing their `max_stopping_time` would catch both bugs and lies; that is future work.
 
 **Honest scope limit**: none of this has been run across two physically
 separate machines, or over a real (non-loopback) network, in this

@@ -32,6 +32,49 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Requests and responses in this protocol are a few dozen bytes. A larger
+/// `Content-Length` is refused before anything is allocated: the old code did
+/// `vec![0u8; content_length]` on whatever the peer sent, so one request with
+/// `Content-Length: 99999999999999` aborted the coordinator.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// A peer that connects and then sends nothing used to pin its thread forever.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn parse_content_length(line: &str) -> std::io::Result<Option<usize>> {
+    let Some(rest) = line
+        .to_ascii_lowercase()
+        .strip_prefix("content-length:")
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let n: usize = rest
+        .trim()
+        .parse()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad Content-Length"))?;
+    if n > MAX_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Content-Length {n} exceeds {MAX_BODY_BYTES}"),
+        ));
+    }
+    Ok(Some(n))
+}
+
+/// Reads one CRLF line of at most 8 KiB (headers have no business being longer).
+fn read_line_bounded(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<usize> {
+    let n = reader.take(8 * 1024).read_line(line)?;
+    if n == 8 * 1024 && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "header line too long",
+        ));
+    }
+    Ok(n)
+}
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct ClaimResponse {
@@ -59,20 +102,20 @@ pub struct ReportResponse {
 fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    read_line_bounded(&mut reader, &mut request_line)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
 
     let mut content_length: usize = 0;
-    loop {
+    for _ in 0..100 {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_line_bounded(&mut reader, &mut line)?;
         if line == "\r\n" || line.is_empty() {
             break;
         }
-        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
+        if let Some(n) = parse_content_length(&line)? {
+            content_length = n;
         }
     }
 
@@ -101,7 +144,7 @@ fn handle_connection(
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/claim") => {
-            let mut c = coord.lock().unwrap();
+            let mut c = coord.lock().unwrap_or_else(|p| p.into_inner());
             match c.claim() {
                 Some((lo, hi)) => {
                     let body = serde_json::to_string(&ClaimResponse { lo, hi }).unwrap();
@@ -114,7 +157,7 @@ fn handle_connection(
             let req: Result<ReportRequest, _> = serde_json::from_slice(&body);
             match req {
                 Ok(r) => {
-                    let mut c = coord.lock().unwrap();
+                    let mut c = coord.lock().unwrap_or_else(|p| p.into_inner());
                     let result = c.report(r.lo, r.hi, r.count, r.max_stopping_time);
                     let resp = match result {
                         Ok(()) => ReportResponse {
@@ -144,6 +187,9 @@ fn describe_report_error(e: &ReportError) -> String {
     match e {
         ReportError::NotClaimed => {
             "not_claimed: this range was never handed out by /claim".to_string()
+        }
+        ReportError::CountMismatch { expected, got } => {
+            format!("count_mismatch: range holds {expected} integers but the report checked {got}")
         }
         ReportError::ConflictingDuplicate { existing } => {
             format!(
@@ -181,6 +227,8 @@ pub fn serve(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
+                stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
                 let coord = Arc::clone(&coord);
                 std::thread::spawn(move || {
                     let _ = handle_connection(stream, &coord);
@@ -198,6 +246,7 @@ pub fn serve(
 /// Returns `Ok(None)` if the server reports nothing left to claim.
 pub fn claim_from(addr: &str) -> std::io::Result<Option<(u64, u64)>> {
     let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.write_all(b"GET /claim HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let (status, body) = read_response(&mut stream)?;
     if status.starts_with("204") {
@@ -224,6 +273,7 @@ pub fn report_to(
     };
     let json = serde_json::to_string(&req).unwrap();
     let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     let request = format!(
         "POST /report HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
         json.len()
@@ -244,14 +294,14 @@ fn read_response(stream: &mut TcpStream) -> std::io::Result<(String, String)> {
         .to_string();
 
     let mut content_length = 0usize;
-    loop {
+    for _ in 0..100 {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_line_bounded(&mut reader, &mut line)?;
         if line == "\r\n" || line.is_empty() {
             break;
         }
-        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
+        if let Some(n) = parse_content_length(&line)? {
+            content_length = n;
         }
     }
     let mut body = vec![0u8; content_length];
@@ -270,7 +320,15 @@ pub fn run_worker(addr: &str, simd: &SimdSieve) -> std::io::Result<u64> {
             None => return Ok(total),
             Some((lo, hi)) => {
                 let report = verify_range_simd_with_engine(simd, lo, hi, ActiveEngine::Scalar);
-                report_to(addr, lo, hi, report.count, report.max_stopping_time)?;
+                let resp = report_to(addr, lo, hi, report.count, report.max_stopping_time)?;
+                // A rejected report means this range is NOT verified. The old loop
+                // ignored the response and counted the range anyway.
+                if !resp.ok {
+                    return Err(std::io::Error::other(format!(
+                        "coordinator rejected [{lo}, {hi}): {}",
+                        resp.error.unwrap_or_default()
+                    )));
+                }
                 total += report.count;
             }
         }
@@ -369,6 +427,33 @@ mod tests {
         // work.)
         assert_eq!(direct.count, target - 1);
 
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_huge_content_length_is_refused_and_the_server_keeps_serving() {
+        let (addr, stop, handle) = start_test_server(1000, 100);
+
+        // The old server did vec![0u8; 99999999999999] here and the process aborted.
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(b"POST /report HTTP/1.1\r\nContent-Length: 99999999999999\r\n\r\n")
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf); // connection is simply dropped
+
+        assert_eq!(claim_from(&addr).unwrap(), Some((1, 101)));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_partial_count_is_rejected_over_http() {
+        let (addr, stop, handle) = start_test_server(1000, 100);
+        let (lo, hi) = claim_from(&addr).unwrap().unwrap();
+        let resp = report_to(&addr, lo, hi, 99, 42).unwrap();
+        assert!(!resp.ok);
+        assert!(resp.error.unwrap().contains("count_mismatch"));
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
     }

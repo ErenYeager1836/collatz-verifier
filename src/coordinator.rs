@@ -27,6 +27,12 @@
 //! environment, explicit about the boundary of what that is.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// How long a worker may hold a claimed range before it is handed to someone
+/// else. Without a lease, a worker that crashed after `/claim` left a hole that
+/// no one would ever fill, so the verified prefix stopped there for good.
+pub const DEFAULT_LEASE: Duration = Duration::from_secs(600);
 
 /// A range `[lo, hi)` that was reported as fully verified, along with the
 /// statistics computed for it.
@@ -45,6 +51,9 @@ pub enum ReportError {
     /// (or was already reported and completed) - the client is reporting
     /// something the coordinator didn't ask for.
     NotClaimed,
+    /// `count` must equal `hi - lo`: every integer in the range was checked.
+    /// Anything else is a partial or broken run and must not count as verified.
+    CountMismatch { expected: u64, got: u64 },
     /// This exact `[lo, hi)` was already reported complete, but with
     /// *different* statistics than this report - a genuine conflict. This
     /// should never happen with correctly-implemented, non-buggy workers
@@ -68,10 +77,11 @@ pub struct Coordinator {
     target: u64,
     batch_size: u64,
     next_unclaimed: u64,
+    lease: Duration,
     /// Ranges handed out via `claim` that haven't been reported complete
     /// yet, keyed by `lo` (ranges are disjoint by construction, so `lo`
-    /// uniquely identifies one).
-    claimed: BTreeMap<u64, u64>,
+    /// uniquely identifies one), with the instant their lease expires.
+    claimed: BTreeMap<u64, (u64, Instant)>,
     /// Ranges reported complete, keyed by `lo`.
     completed: BTreeMap<u64, CompletedRange>,
 }
@@ -82,6 +92,7 @@ impl Coordinator {
             target,
             batch_size,
             next_unclaimed: 1,
+            lease: DEFAULT_LEASE,
             claimed: BTreeMap::new(),
             completed: BTreeMap::new(),
         }
@@ -90,15 +101,43 @@ impl Coordinator {
     /// Hand out the next unclaimed range, or `None` if the whole target
     /// has already been claimed (not necessarily *completed* - see
     /// [`Coordinator::contiguous_verified_prefix`] for that).
+    /// Sets how long a claim stays reserved for the worker that took it.
+    pub fn with_lease(mut self, lease: Duration) -> Self {
+        self.lease = lease;
+        self
+    }
+
     pub fn claim(&mut self) -> Option<(u64, u64)> {
+        self.claim_at(Instant::now())
+    }
+
+    /// Hands out the oldest expired lease first, then fresh work. The original
+    /// holder of a re-issued range may still report it: the first report wins and
+    /// a second, identical one is an idempotent duplicate (a different one is a
+    /// conflict, which is exactly the signal a nondeterministic worker should give).
+    pub fn claim_at(&mut self, now: Instant) -> Option<(u64, u64)> {
+        let expired = self
+            .claimed
+            .iter()
+            .find(|(_, &(_, expiry))| expiry <= now)
+            .map(|(&lo, &(hi, _))| (lo, hi));
+        if let Some((lo, hi)) = expired {
+            self.claimed.insert(lo, (hi, now + self.lease));
+            return Some((lo, hi));
+        }
         if self.next_unclaimed >= self.target {
             return None;
         }
         let lo = self.next_unclaimed;
-        let hi = (lo + self.batch_size).min(self.target);
+        let hi = lo.saturating_add(self.batch_size).min(self.target);
         self.next_unclaimed = hi;
-        self.claimed.insert(lo, hi);
+        self.claimed.insert(lo, (hi, now + self.lease));
         Some((lo, hi))
+    }
+
+    /// Ranges handed out and not yet reported.
+    pub fn outstanding(&self) -> usize {
+        self.claimed.len()
     }
 
     /// Record a completed range, checking for conflicts first. See
@@ -110,6 +149,12 @@ impl Coordinator {
         count: u64,
         max_stopping_time: u64,
     ) -> Result<(), ReportError> {
+        if hi <= lo || count != hi - lo {
+            return Err(ReportError::CountMismatch {
+                expected: hi.saturating_sub(lo),
+                got: count,
+            });
+        }
         let candidate = CompletedRange {
             lo,
             hi,
@@ -146,7 +191,7 @@ impl Coordinator {
         // Must correspond to an outstanding claim (exact boundaries) -
         // refuses to accept a report for work that was never handed out.
         match self.claimed.get(&lo) {
-            Some(&claimed_hi) if claimed_hi == hi => {
+            Some(&(claimed_hi, _)) if claimed_hi == hi => {
                 self.claimed.remove(&lo);
                 self.completed.insert(lo, candidate);
                 Ok(())
@@ -220,14 +265,14 @@ mod tests {
 
         // Client B finishes first (out of order) - must not corrupt the
         // contiguous-prefix calculation.
-        coord.report(lo2, hi2, 100, 50).unwrap();
+        coord.report(lo2, hi2, hi2 - lo2, 50).unwrap();
         assert_eq!(
             coord.contiguous_verified_prefix(),
             1,
             "a later range completing first must not advance the prefix past a gap"
         );
 
-        coord.report(lo1, hi1, 100, 30).unwrap();
+        coord.report(lo1, hi1, hi1 - lo1, 30).unwrap();
         assert_eq!(
             coord.contiguous_verified_prefix(),
             201,
@@ -323,5 +368,45 @@ mod tests {
             target - 1,
             "every integer in [1, target) counted exactly once"
         );
+    }
+
+    #[test]
+    fn a_report_that_did_not_check_every_integer_is_rejected() {
+        let mut coord = Coordinator::new(1_000, 100);
+        let (lo, hi) = coord.claim().unwrap();
+        assert_eq!(
+            coord.report(lo, hi, 0, 0),
+            Err(ReportError::CountMismatch {
+                expected: 100,
+                got: 0
+            })
+        );
+        assert_eq!(
+            coord.contiguous_verified_prefix(),
+            1,
+            "nothing was verified"
+        );
+        assert_eq!(coord.report(lo, hi, 100, 7), Ok(()));
+        assert_eq!(coord.contiguous_verified_prefix(), 101);
+    }
+
+    #[test]
+    fn a_claim_abandoned_by_a_crashed_worker_is_reissued_after_its_lease() {
+        let t0 = Instant::now();
+        let lease = Duration::from_secs(60);
+        let mut coord = Coordinator::new(201, 100).with_lease(lease);
+        let crashed = coord.claim_at(t0).unwrap(); // [1, 101): worker dies
+        let other = coord.claim_at(t0).unwrap(); // [101, 201)
+        assert_eq!(coord.claim_at(t0 + Duration::from_secs(59)), None);
+
+        coord.report(other.0, other.1, 100, 3).unwrap();
+        let reissued = coord.claim_at(t0 + lease).unwrap();
+        assert_eq!(reissued, crashed);
+        coord.report(reissued.0, reissued.1, 100, 5).unwrap();
+        assert_eq!(coord.contiguous_verified_prefix(), 201);
+        assert_eq!(coord.outstanding(), 0);
+
+        // The original worker comes back and reports the same result: harmless.
+        assert_eq!(coord.report(crashed.0, crashed.1, 100, 5), Ok(()));
     }
 }

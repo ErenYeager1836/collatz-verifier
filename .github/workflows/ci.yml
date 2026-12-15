@@ -32,11 +32,37 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
-    name: cargo test (release)
-    runs-on: ubuntu-latest
+    name: cargo test (release, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is arm64: proves the x86-only SIMD code is cfg-gated
+        # correctly and the scalar fallback is what runs there.
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run unit + integration tests, including the cross-verification gate
         run: cargo test --release --all-targets
+
+  coordinator-e2e:
+    name: coordinator + 2 workers (separate processes)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Run a coordinator and two worker processes over TCP
+        run: |
+          bin=target/release/collatz-verifier
+          $bin serve-coordinator --target 20000001 --batch-size 1000000 --bind 127.0.0.1:7878 --seconds 20 > coord.log &
+          sleep 1
+          $bin run-worker --addr 127.0.0.1:7878 --k 16 &
+          $bin run-worker --addr 127.0.0.1:7878 --k 16
+          wait
+          cat coord.log
+          grep -q "Contiguous verified prefix: \[1, 20000001)" coord.log
+          grep -q "Total reported count: 20000000," coord.log

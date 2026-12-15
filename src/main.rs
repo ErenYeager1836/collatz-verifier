@@ -132,6 +132,10 @@ enum Commands {
         /// runs; omit for a long-running server).
         #[arg(long)]
         seconds: Option<u64>,
+        /// Re-issue a claimed range to another worker if it is not reported
+        /// within this many seconds (covers crashed or disconnected workers).
+        #[arg(long, default_value_t = 600)]
+        lease_secs: u64,
     },
     /// Run a distributed-coordination worker: repeatedly claims a range
     /// from --addr, verifies it locally, and reports back, until the
@@ -339,6 +343,7 @@ fn main() {
             batch_size,
             bind,
             seconds,
+            lease_secs,
         } => {
             use collatz_verifier::coordinator::Coordinator;
             use std::net::TcpListener;
@@ -347,12 +352,15 @@ fn main() {
 
             let listener = TcpListener::bind(&bind).expect("failed to bind");
             println!("Coordinator listening on {bind}, target={target}, batch_size={batch_size}");
-            let coord = Arc::new(Mutex::new(Coordinator::new(target, batch_size)));
+            let coord = Arc::new(Mutex::new(
+                Coordinator::new(target, batch_size)
+                    .with_lease(std::time::Duration::from_secs(lease_secs)),
+            ));
             let start = Instant::now();
             collatz_verifier::distributed::serve(listener, Arc::clone(&coord), || {
                 seconds.is_some_and(|s| start.elapsed().as_secs() >= s)
             });
-            let c = coord.lock().unwrap();
+            let c = coord.lock().unwrap_or_else(|p| p.into_inner());
             let prefix = c.contiguous_verified_prefix();
             let (total_count, max_stop) = c.completed_summary();
             println!("Coordinator stopped. Contiguous verified prefix: [1, {prefix}).");
